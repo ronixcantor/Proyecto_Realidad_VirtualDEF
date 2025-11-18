@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Three.js VR - Diana Neon (Niveles Final)</title>
+  <style>
+    body { margin:0; overflow:hidden; background:#000; font-family: Arial, sans-serif; }
+    canvas { display:block; }
+
+    /* Mirilla circular */
+    #crosshair {
+      position: fixed; left:50%; top:50%;
+      width:40px; height:40px; margin-left:-20px; margin-top:-20px;
+      border:3px solid #00ffff; border-radius:50%; box-shadow:0 0 10px #00ffff;
+      background:transparent; z-index:10;
+    }
+    #crosshair::after {
+      content:""; position:absolute; width:6px; height:6px; border-radius:50%;
+      border:2px solid rgba(0,255,255,0.6); left:50%; top:50%; transform:translate(-50%,-50%);
+    }
+
+    /* HUD */
+    #hud { position: fixed; top:12px; right:12px; z-index:20; text-align:right; }
+    #scoreBox, #lifeBox { background: rgba(0,0,0,0.6); color:#fff; padding:10px 14px; border-radius:8px; font-size:16px; margin-bottom:8px; display:block; }
+
+    /* Pantalla grande de inicio / completado */
+    #startScreen { position: fixed; top:40%; width:100%; text-align:center; color:white; text-shadow:0 0 18px #0ff; z-index:50; pointer-events:none; display:none; animation: blink 1s infinite; }
+    #startScreen .big { font-size:60px; font-weight:bold; }
+    #startScreen .small { font-size:24px; margin-top:10px; opacity:0.85; }
+    @keyframes blink { 0%{opacity:1}50%{opacity:0.3}100%{opacity:1} }
+
+    /* Texto flotante general (puntos) */
+    .floatScore{
+      position: fixed; left:50%; top:50%; transform:translate(-50%,-50%);
+      font-size:40px; color:#ffea00; font-weight:bold; z-index:60; pointer-events:none;
+      animation: floatUp 1s ease-out forwards;
+    }
+    @keyframes floatUp { 0%{transform:translate(-50%,-50%);opacity:1}100%{transform:translate(-50%,-150%);opacity:0} }
+
+    /* Texto flotante grande para niveles */
+    .levelFloat {
+      position: fixed;
+      left: 50%;
+      top: 45%;
+      transform: translate(-50%, -50%);
+      font-size: 64px;
+      font-weight: 900;
+      color: #00eaff;
+      text-shadow: 0 0 30px #00eaff, 0 0 10px rgba(0,255,255,0.3);
+      z-index: 200;
+      pointer-events: none;
+      animation: levelFloatAnim 1.5s ease-out forwards;
+    }
+    @keyframes levelFloatAnim {
+      0% { opacity: 1; transform: translate(-50%, -50%); }
+      100% { opacity: 0; transform: translate(-50%, -150%); }
+    }
+
+  </style>
+</head>
+<body>
+  <div id="crosshair"></div>
+
+  <div id="hud">
+    <div id="scoreBox">Puntos: 0</div>
+    <div id="lifeBox">Vidas: 10</div>
+  </div>
+
+  <div id="startScreen">
+    <div class="big" id="startBig">NIVEL 1</div>
+    <div class="small" id="startSmall">iniciar</div>
+  </div>
+
+<script type="module">
+/* =============================
+   Dependencias
+   ============================= */
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+import { VRButton } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/webxr/VRButton.js";
+
+/* =============================
+   Estado global / config
+   ============================= */
+let scene, camera, renderer;
+let pivot;
+let targets = [];
+let projectiles = [];
+let enemyShots = [];
+let score = 0;
+let lives = 10;
+
+let CURRENT_LEVEL = 1;
+let NEXT_LEVEL_PENDING = null;
+let GAME_RUNNING = false;
+let WAITING_TO_START = true;
+let startLock = false;
+
+let MIN_TARGETS = 7;
+let MAX_TARGETS = 10;
+let MOVE_SPEED_MULT = 1.0;
+
+/* spawn control */
+let pendingSpawnTimers = []; // guardar IDs de setTimeout para limpiar si es necesario
+let spawnBatchActive = false;
+
+/* =============================
+   Inicialización three.js
+   ============================= */
+scene = new THREE.Scene();
+scene.background = new THREE.Color(0x050505);
+
+camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 200);
+camera.position.set(0,1.6,0);
+
+pivot = new THREE.Object3D();
+pivot.position.set(0,0,3);
+pivot.add(camera);
+scene.add(pivot);
+
+renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+const pLight = new THREE.PointLight(0x00ffea, 1.8, 40);
+pLight.position.set(0,6,0);
+scene.add(pLight);
+
+/* Piso arcade (igual que pediste) */
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(40,40,8,8), new THREE.MeshBasicMaterial({ color:0x080820 }));
+floor.rotation.x = -Math.PI/2;
+scene.add(floor);
+
+/* =============================
+   DIANAS: estilos + textura (canvas optimizado)
+   ============================= */
+const DIANA_STYLES = [
+  ["#a600ff","#000000","#ffffff"],
+  ["#00ff44","#000000","#ffffff"],
+  ["#ffee00","#000000","#ffffff"]
+];
+
+function createDianaTexture(styleIndex){
+  const style = DIANA_STYLES[(styleIndex ?? Math.floor(Math.random()*DIANA_STYLES.length))];
+  const neon = style[0], black = style[1], white = style[2];
+  const s = 256; // pequeño para rendimiento
+  const canvas = document.createElement('canvas'); canvas.width = canvas.height = s;
+  const ctx = canvas.getContext('2d');
+  const mid = s/2;
+  const rings = [{r:0.50,color:neon},{r:0.40,color:black},{r:0.30,color:neon},{r:0.20,color:black},{r:0.10,color:white}];
+  ctx.clearRect(0,0,s,s);
+  rings.forEach(r=>{
+    ctx.beginPath();
+    ctx.fillStyle = r.color;
+    ctx.shadowBlur = 20;
+    ctx.shadowColor = r.color;
+    ctx.arc(mid, mid, s*r.r, 0, Math.PI*2);
+    ctx.fill();
+  });
+  return new THREE.CanvasTexture(canvas);
+}
+
+/* =============================
+   CREAR DIANA
+   ============================= */
+function randomSpawnAroundPlayer() {
+  const radius = 4 + Math.random() * 8; // distancia 4–12 metros
+  const angle = Math.random() * Math.PI * 2;
+
+  // posición alrededor del jugador (pivot)
+  const x = pivot.position.x + Math.cos(angle) * radius;
+  const z = pivot.position.z + Math.sin(angle) * radius;
+
+  // altura aleatoria normal
+  const y = 0.8 + Math.random() * 2.2;
+
+  return new THREE.Vector3(x, y, z);
+}
+
+function createTarget(){
+  const geom = new THREE.CircleGeometry(0.75,64);
+  const mat = new THREE.MeshBasicMaterial({ map: createDianaTexture(), side: THREE.DoubleSide });
+  const m = new THREE.Mesh(geom, mat);
+
+  m.position.copy(randomSpawnAroundPlayer());
+  m.userData = { origin: m.position.clone(), time:0, alive:true, timeout: null, nextShotTime: null };
+
+  // tiempo aleatorio 5-10s para desaparecer
+  const life = 5000 + Math.random()*5000;
+  const tid = setTimeout(()=>{
+    if (m.userData && m.userData.alive) {
+      m.userData.alive = false;
+      if (m.parent) m.parent.remove(m);
+      const idx = targets.indexOf(m); if (idx !== -1) targets.splice(idx,1);
+      // spawn controlado después de que se removió (si juego en marcha)
+      if (GAME_RUNNING) spawnTargetsUntilMax();
+    }
+  }, life);
+  m.userData.timeout = tid;
+
+  targets.push(m);
+  scene.add(m);
+  return m;
+}
+
+/* =============================
+   SPAWN ESCALONADO (evita freeze)
+   ============================= */
+function spawnTargetsUntilMax(){
+  if (spawnBatchActive) return;
+  if (!GAME_RUNNING) return;
+
+  spawnBatchActive = true;
+  targets = targets.filter(t => t.userData && t.userData.alive);
+
+  function step(){
+    if (!GAME_RUNNING) { spawnBatchActive = false; return; }
+    targets = targets.filter(t => t.userData && t.userData.alive);
+    if (targets.length < MAX_TARGETS) {
+      createTarget();
+      const id = setTimeout(step, 50);
+      pendingSpawnTimers.push(id);
+    } else {
+      spawnBatchActive = false;
+    }
+  }
+
+  const id0 = setTimeout(step, 30);
+  pendingSpawnTimers.push(id0);
+}
+
+/* =============================
+   LIMPIAR ENTIDADES
+   ============================= */
+function clearAllEntities(){
+  pendingSpawnTimers.forEach(id => clearTimeout(id));
+  pendingSpawnTimers = [];
+  spawnBatchActive = false;
+
+  projectiles.forEach(p=> { if (p.parent) p.parent.remove(p); });
+  projectiles = [];
+
+  enemyShots.forEach(e=> { if (e.parent) e.parent.remove(e); });
+  enemyShots = [];
+
+  targets.forEach(t=>{
+    if (t.userData && t.userData.timeout) clearTimeout(t.userData.timeout);
+    if (t.parent) t.parent.remove(t);
+  });
+  targets = [];
+}
+
+/* =============================
+   PROYECTIL JUGADOR (cilindro neon) - mantenido igual
+   ============================= */
+function shootProjectile() {
+    if (!GAME_RUNNING) return;
+
+    // Posición del disparo
+    const origin = new THREE.Vector3();
+    camera.getWorldPosition(origin);
+
+    // Dirección del disparo
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir);
+    dir.normalize();
+
+    // Geometría del láser (cilindro)
+    const length = 1.0;
+    const radius = 0.03;
+
+    const geom = new THREE.CylinderGeometry(radius, radius, length, 16);
+
+    // IMPORTANTE: acostar el cilindro antes de crear la malla
+    geom.rotateX(Math.PI / 2);
+
+    // Material del láser
+    const mat = new THREE.MeshBasicMaterial({
+        color: 0x00eaff,
+        transparent: true,
+        opacity: 1,
+    });
+
+    const proj = new THREE.Mesh(geom, mat);
+
+    // Spawn al frente de la cámara
+    const spawn = origin.clone().add(dir.clone().multiplyScalar(0.6));
+    proj.position.copy(spawn);
+
+    // Orientación del láser en la dirección de la cámara
+    proj.quaternion.setFromUnitVectors(
+        new THREE.Vector3(0, 0, 1), // eje del cilindro
+        dir
+    );
+
+    // Velocidad del disparo
+    proj.userData = { velocity: dir.clone().multiplyScalar(2.5) };
+
+    scene.add(proj);
+    projectiles.push(proj);
+}
+
+window.addEventListener('click', shootProjectile);
+
+/* =============================
+   ENEMY SHOT (cilindro rojo lento)
+   ============================= */
+function spawnEnemyShot(fromTarget){
+  const geom = new THREE.CylinderGeometry(0.015, 0.015, 0.8, 8);
+  const mat = new THREE.MeshBasicMaterial({ color: 0xff3366 });
+  const shot = new THREE.Mesh(geom, mat);
+
+  const camPos = new THREE.Vector3();
+  camera.getWorldPosition(camPos);
+  const dir = new THREE.Vector3().subVectors(camPos, fromTarget.position).normalize();
+
+  // orientar cilindro hacia dir
+  const forward = new THREE.Vector3(0,0,1);
+  const q = new THREE.Quaternion().setFromUnitVectors(forward, dir.clone());
+  shot.quaternion.copy(q);
+
+  const spawn = fromTarget.position.clone().add(dir.clone().multiplyScalar(0.5));
+  shot.position.copy(spawn);
+
+  shot.userData = { velocity: dir.clone().multiplyScalar(0.35) };
+
+  scene.add(shot);
+  enemyShots.push(shot);
+}
+
+/* =============================
+   TEXTOS FLOTANTES
+   ============================= */
+function showFloatingScore(amount){
+  const d = document.createElement('div'); d.className = 'floatScore'; d.textContent = '+'+amount;
+  document.body.appendChild(d); setTimeout(()=>d.remove(),1000);
+}
+
+function showLevelFloat(text){
+  const d = document.createElement('div');
+  d.className = 'levelFloat';
+  d.textContent = text;
+  document.body.appendChild(d);
+  setTimeout(()=>d.remove(),1500);
+}
+
+/* =============================
+   HUD / vidas / reinicio
+   ============================= */
+function updateLifeBox(){
+  const lb = document.getElementById('lifeBox');
+  lb.textContent = 'Vidas: ' + lives;
+}
+
+function restartGameToStart(){
+  clearAllEntities();
+  score = 0;
+  lives = 10;
+  CURRENT_LEVEL = 1;
+  MIN_TARGETS = 7; MAX_TARGETS = 10; MOVE_SPEED_MULT = 1.0;
+  document.getElementById('scoreBox').textContent = 'Puntos: 0';
+  updateLifeBox();
+  showStartScreen('NIVEL 1','iniciar');
+}
+
+/* =============================
+   PUNTUACIÓN Y NIVELES
+   ============================= */
+function addPoints(amount){
+  score += amount;
+  document.getElementById('scoreBox').textContent = 'Puntos: ' + score;
+  showFloatingScore(amount);
+
+  // Nivel 1 -> Nivel 2 (1000)
+  if (CURRENT_LEVEL === 1 && score >= 1000) {
+    CURRENT_LEVEL = 2;
+    showLevelFloat('NIVEL 2');
+    MIN_TARGETS = 10;
+    MAX_TARGETS = 12;
+    MOVE_SPEED_MULT = 1.35;
+    spawnTargetsUntilMax();
+  }
+  // Nivel 2 -> Nivel 3 (2500)
+  else if (CURRENT_LEVEL === 2 && score >= 2500) {
+    CURRENT_LEVEL = 3;
+    showLevelFloat('NIVEL 3');
+    // Nivel 3 settings
+    MIN_TARGETS = 10;
+    MAX_TARGETS = 12;
+    MOVE_SPEED_MULT = 1.5;
+    lives = 10;
+    updateLifeBox();
+    spawnTargetsUntilMax();
+  }
+  // Nivel 3 completado (5000)
+  else if (CURRENT_LEVEL === 3 && score >= 5000) {
+    GAME_RUNNING = false;
+    clearAllEntities();
+    showStartScreen('JUEGO COMPLETADO','');
+  }
+}
+
+/* =============================
+   START SCREEN (inicio) y triggers
+   ============================= */
+const startScreen = document.getElementById('startScreen');
+const startBig = document.getElementById('startBig');
+const startSmall = document.getElementById('startSmall');
+
+function showStartScreen(big, small='iniciar'){
+  startBig.textContent = big; startSmall.textContent = small; startScreen.style.display = 'block';
+  WAITING_TO_START = true; GAME_RUNNING = false; startLock = true;
+}
+function hideStartScreen(){
+  startScreen.style.display = 'none'; WAITING_TO_START = false; startLock = false;
+}
+
+function triggerStartFromScreen(){
+  if (!startLock) return;
+  hideStartScreen();
+  startLock = false;
+  NEXT_LEVEL_PENDING = null;
+
+  // siempre iniciar desde CURRENT_LEVEL
+  if (CURRENT_LEVEL === 1){
+    score = 0;
+    document.getElementById('scoreBox').textContent = 'Puntos: 0';
+    MIN_TARGETS = 7; MAX_TARGETS = 10; MOVE_SPEED_MULT = 1.0;
+    clearAllEntities();
+    GAME_RUNNING = true;
+    spawnTargetsUntilMax();
+  } else if (CURRENT_LEVEL === 2){
+    MIN_TARGETS = 10; MAX_TARGETS = 12; MOVE_SPEED_MULT = 1.35;
+    clearAllEntities();
+    GAME_RUNNING = true;
+    spawnTargetsUntilMax();
+  } else if (CURRENT_LEVEL === 3){
+    MIN_TARGETS = 10; MAX_TARGETS = 12; MOVE_SPEED_MULT = 1.5;
+    lives = 10; updateLifeBox();
+    clearAllEntities();
+    GAME_RUNNING = true;
+    spawnTargetsUntilMax();
+  }
+}
+
+window.addEventListener('keydown', e=>{
+  if (e.code === 'Space' && startLock) {
+    triggerStartFromScreen();
+  }
+});
+
+/* head shake start (VR) */
+let prevQuat = new THREE.Quaternion();
+let shakeTimestamps = [];
+function detectHeadShakeToStart(){
+  if (!renderer.xr.isPresenting) { prevQuat.copy(camera.quaternion); return; }
+  const q = camera.quaternion; const angle = q.angleTo(prevQuat);
+  if (angle > 0.45 && startLock) {
+    const now = performance.now();
+    shakeTimestamps.push(now);
+    shakeTimestamps = shakeTimestamps.filter(t => now - t < 1200);
+    if (shakeTimestamps.length >= 2) {
+      triggerStartFromScreen(); shakeTimestamps = [];
+    }
+  }
+  prevQuat.copy(q);
+}
+
+/* Mostrar pantalla inicial */
+showStartScreen('NIVEL 1','iniciar');
+updateLifeBox();
+
+/* =============================
+   Movimiento (flechas) + rotacion WASD
+   ============================= */
+const MOVE_SPEED = 0.1;
+const keys = {};
+window.addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+function updateMovementAndRotation(){
+  const rotSpeed = 0.03;
+  if (keys['a']) pivot.rotation.y += rotSpeed;
+  if (keys['d']) pivot.rotation.y -= rotSpeed;
+
+  if (keys['w']) { camera.rotation.x -= rotSpeed; camera.rotation.x = Math.max(-1.4,Math.min(1.4,camera.rotation.x)); }
+  if (keys['s']) { camera.rotation.x += rotSpeed; camera.rotation.x = Math.max(-1.4,Math.min(1.4,camera.rotation.x)); }
+
+  let move = new THREE.Vector3();
+  const forward = new THREE.Vector3();
+  pivot.getWorldDirection(forward); forward.y = 0; forward.normalize();
+  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).normalize();
+
+  if (keys['arrowup']) move.add(forward.clone().multiplyScalar(MOVE_SPEED));
+  if (keys['arrowdown']) move.add(forward.clone().multiplyScalar(-MOVE_SPEED));
+  if (keys['arrowleft']) move.add(right.clone().multiplyScalar(-MOVE_SPEED));
+  if (keys['arrowright']) move.add(right.clone().multiplyScalar(MOVE_SPEED));
+
+  const next = pivot.position.clone().add(move);
+  if (next.x > -12 && next.x < 12 && next.z > -12 && next.z < 12) {
+    pivot.position.copy(next);
+  }
+}
+
+/* =============================
+   LOOP PRINCIPAL
+   ============================= */
+renderer.setAnimationLoop(()=>{
+  detectHeadShakeToStart();
+  updateMovementAndRotation();
+
+  if (!GAME_RUNNING) {
+    renderer.render(scene, camera);
+    return;
+  }
+
+  // spawn escalonado
+  spawnTargetsUntilMax();
+
+  const now = performance.now();
+
+  // mover targets y (nivel3) disparos enemigos
+  targets.forEach(t=>{
+    if (!t.userData.alive) return;
+    t.userData.time += 0.016 * MOVE_SPEED_MULT;
+    const tt = t.userData.time;
+    const radius = 0.5;
+    t.position.x = t.userData.origin.x + Math.sin(tt * 1.1) * radius;
+    t.position.y = t.userData.origin.y + Math.cos(tt * 1.8) * radius * 0.7;
+    t.position.z = t.userData.origin.z + Math.sin(tt * 0.9) * radius;
+
+    if (CURRENT_LEVEL === 2) {
+      t.position.z += Math.sin(tt * 2.0) * 0.6;
+    }
+    if (CURRENT_LEVEL === 3) {
+      // en nivel 3 acercar/alejar y disparos lentos
+      t.position.z += Math.sin(tt * 2.2) * 0.9;
+      if (!t.userData.nextShotTime) {
+        t.userData.nextShotTime = now + (4000 + Math.random()*3000);
+      } else if (now >= t.userData.nextShotTime) {
+        if (t.userData.alive) spawnEnemyShot(t);
+        t.userData.nextShotTime = now + (4000 + Math.random()*3000);
+      }
+    }
+
+    const camWorld = new THREE.Vector3();
+    camera.getWorldPosition(camWorld);
+    t.lookAt(camWorld);
+  });
+
+  // mover proyectiles jugador y chequear colisiones
+  for (let i = projectiles.length - 1; i >= 0; i--){
+    const p = projectiles[i];
+    p.position.add(p.userData.velocity);
+
+    if (p.position.length() > 200) {
+      if (p.parent) p.parent.remove(p);
+      projectiles.splice(i,1);
+      continue;
+    }
+
+    for (let j = targets.length -1; j >= 0; j--){
+      const t = targets[j];
+      if (!t.userData.alive) continue;
+      const d = p.position.distanceTo(t.position);
+      if (d < 0.9){
+        const normal = new THREE.Vector3(0,0,1).applyQuaternion(t.quaternion);
+        const toHit = p.position.clone().sub(t.position);
+        const distToPlane = toHit.dot(normal);
+        const projected = toHit.sub(normal.clone().multiplyScalar(distToPlane));
+        const hitDist = projected.length();
+        let pts = 50;
+        if (hitDist < 0.15) pts = 100; else if (hitDist < 0.35) pts = 75;
+        addPoints(pts);
+
+        // remove target safely
+        t.userData.alive = false;
+        if (t.userData && t.userData.timeout) clearTimeout(t.userData.timeout);
+        if (t.parent) t.parent.remove(t);
+        targets.splice(j,1);
+
+        if (GAME_RUNNING) spawnTargetsUntilMax();
+
+        if (p.parent) p.parent.remove(p);
+        projectiles.splice(i,1);
+        break;
+      }
+    }
+  }
+
+  // mover enemyShots y chequear colisión con jugador
+  for (let i = enemyShots.length - 1; i >= 0; i--){
+    const s = enemyShots[i];
+    s.position.addScaledVector(s.userData.velocity, 1.0);
+
+    const camPos = new THREE.Vector3();
+    camera.getWorldPosition(camPos);
+    const distToCam = s.position.distanceTo(camPos);
+    if (distToCam < 0.5) {
+      if (s.parent) s.parent.remove(s);
+      enemyShots.splice(i,1);
+      lives = Math.max(0, lives - 1);
+      updateLifeBox();
+      if (lives <= 0) {
+        restartGameToStart();
+        renderer.render(scene, camera);
+        return;
+      }
+      continue;
+    }
+
+    if (s.position.length() > 200) {
+      if (s.parent) s.parent.remove(s);
+      enemyShots.splice(i,1);
+    }
+  }
+
+  renderer.render(scene, camera);
+});
+
+/* =============================
+   Resize
+   ============================= */
+window.addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
